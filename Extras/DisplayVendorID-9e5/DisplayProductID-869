@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>DisplayProductID</key>
+	<integer>2153</integer>
+	<key>DisplayProductName</key>
+	<string>Dell Precision 3551</string>
+	<key>DisplayVendorID</key>
+	<integer>2533</integer>
+	<key>display-icon</key>
+	<string>/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-9e5/DisplayProductID-869.icns</string>
+	<key>display-resolution-preview-icon</key>
+	<string>/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-9e5/Precision3551.tiff</string>
+	<key>resolution-preview-height</key>
+	<integer>115</integer>
+	<key>resolution-preview-width</key>
+	<integer>204</integer>
+	<key>resolution-preview-x</key>
+	<integer>26</integer>
+	<key>resolution-preview-y</key>
+	<integer>72</integer>
+</dict>
+</plist>

@@ -1,0 +1,505 @@
+--- a/VoodooI2CHID/VoodooI2CHIDDevice.cpp
++++ b/VoodooI2CHID/VoodooI2CHIDDevice.cpp
+@@ -124,7 +124,11 @@
+     IOReturn ret;
+     unsigned char* report = (unsigned char *)IOMalloc(hid_descriptor.wMaxInputLength);
+ 
+-    api->readI2C(report, hid_descriptor.wMaxInputLength);
++    if (!report) return;
++    if (api->readI2C(report, hid_descriptor.wMaxInputLength) != kIOReturnSuccess) {
++        IOFree(report, hid_descriptor.wMaxInputLength);
++        return;
++    }
+ 
+     int return_size = report[0] | report[1] << 8;
+ 
+@@ -137,12 +141,19 @@
+     if (!ready_for_input)
+         goto exit;
+ 
++    // A 2-byte report is just the length field with no payload: the device's "nothing to report"
++    // packet (HID over I2C spec; Linux i2c-hid drops these too). The Dell ALPS pad sends them between
++    // multi-finger frames. Passing a 0-byte report up makes the multitouch driver forward a stale frame.
++    if (return_size <= 2)
++        goto exit;
++
+     if (return_size > hid_descriptor.wMaxInputLength) {
+         // IOLog("%s: Incomplete report %d/%d\n", getName(), hid_descriptor.wMaxInputLength, return_size);
+         goto exit;
+     }
+ 
+     buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, 0, return_size);
++    if (!buffer) goto exit;
+     buffer->writeBytes(0, report + 2, return_size - 2);
+ 
+     ret = handleReport(buffer, kIOHIDReportTypeInput);
+@@ -205,6 +216,12 @@
+         return;
+ 
+     command_gate->attemptAction(OSMemberFunctionCast(IOCommandGate::Action, this, &VoodooI2CHIDDevice::getInputReport));
++
++    if (apic_alias) {
++        alias_irq_count++;
++        alias_retries = 0;
++        drainAlias();
++    }
+ }
+ 
+ VoodooI2CHIDDevice* VoodooI2CHIDDevice::probe(IOService* provider, SInt32* score) {
+@@ -247,13 +264,13 @@
+ }
+ 
+ void VoodooI2CHIDDevice::releaseResources() {
++    stopInterrupt();
++    teardownApicAlias();
+     if (command_gate) {
+         command_gate->disable();
+         work_loop->removeEventSource(command_gate);
+         OSSafeReleaseNULL(command_gate);
+     }
+-
+-    stopInterrupt();
+ 
+     if (interrupt_simulator) {
+         work_loop->removeEventSource(interrupt_simulator);
+@@ -468,20 +485,12 @@
+     }
+ 
+     interrupt_source = IOInterruptEventSource::interruptEventSource(this, OSMemberFunctionCast(IOInterruptEventAction, this, &VoodooI2CHIDDevice::interruptOccured), api, 0);
+-    if (interrupt_source) {
+-        work_loop->addEventSource(interrupt_source);
+-    } else {
+-        IOLog("%s::%s Warning: Could not get interrupt event source, using polling instead\n", getName(), name);
+-        interrupt_simulator = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &VoodooI2CHIDDevice::simulateInterrupt));
+-
+-        if (!interrupt_simulator) {
+-            IOLog("%s::%s Could not get timer event source\n", getName(), name);
+-            goto exit;
+-        }
+-
+-        work_loop->addEventSource(interrupt_simulator);
+-    }
++    if (!interrupt_source || work_loop->addEventSource(interrupt_source) != kIOReturnSuccess)
++        goto exit;
++    setupApicAlias();
++    if (!apic_alias) goto exit;
+     startInterrupt();
++    if (!alias_armed) goto exit;
+ 
+     lookupQuirks();
+     resetHIDDevice();
+@@ -645,6 +654,18 @@
+         interrupt_simulator->enable();
+     } else if (interrupt_source) {
+         interrupt_source->enable();
++        if (apic_alias) {
++            // AppleAPIC has now programmed RTE k; alias RTE 110 onto it before any reset is sent.
++            if (programApicAlias()) {
++                setProperty("apic-alias", kOSBooleanTrue);
++                alias_retries = 0;
++                drain_timer->setTimeoutMS(1);  // catch a line that was already low (no edge)
++            } else {
++                IOLog("%s::%s APIC alias: programming failed, alias disabled\n", getName(), name);
++                setProperty("apic-alias", kOSBooleanFalse);
++                apic_alias = false;
++            }
++        }
+     }
+     is_interrupt_started = true;
+ }
+@@ -657,7 +678,233 @@
+     if (interrupt_simulator) {
+         interrupt_simulator->disable();
+     } else if (interrupt_source) {
++        if (apic_alias) {
++            if (drain_timer)
++                drain_timer->cancelTimeout();
++            maskApicAlias();
++        }
+         interrupt_source->disable();
+     }
+     is_interrupt_started = false;
+ }
++
++/* ======================================================================
++ * APIC alias mode — see VoodooI2CHIDDevice.hpp for the rationale.
++ * Only enabled for the Dell ALPS touchpad (HID name DELL09C2) when ACPI gave it an
++ * IOAPIC input below 48 and the GPIO pad is routed to an IOAPIC input >= 48.
++ * ====================================================================== */
++
++#define ALIAS_HID_NAME          "DELL09C2"
++#define ALIAS_IOAPIC_PHYS       0xFEC00000ULL   // IOAPIC 0 (ACPI MADT)
++#define ALIAS_PAD_DW0_PHYS      0xFD6D0860ULL   // SBREG 0xFD000000 + port 0x6D + GPP_D14
++#define ALIAS_MAX_READS         16
++#define ALIAS_RECHECK_MS        1
++
++
++#define RTE_LO(n)               (0x10 + 2 * (n))
++#define RTE_HI(n)               (0x11 + 2 * (n))
++#define RTE_MASKED              (1U << 16)
++#define RTE_LEVEL               (1U << 15)
++#define RTE_ACTIVE_LOW          (1U << 13)
++#define RTE_KEEP_MASK           0x00000FFFU     // vector, delivery mode, destination mode
++
++UInt32 VoodooI2CHIDDevice::ioapicRead(UInt32 reg) {
++    ioapic_regs[0] = reg;           // IOREGSEL
++    return ioapic_regs[4];          // IOWIN (offset 0x10)
++}
++
++void VoodooI2CHIDDevice::ioapicWrite(UInt32 reg, UInt32 value) {
++    ioapic_regs[0] = reg;
++    ioapic_regs[4] = value;
++}
++
++void VoodooI2CHIDDevice::setupApicAlias() {
++    apic_alias = false;
++
++    if (!name || strcmp(name, ALIAS_HID_NAME) != 0 || hid_descriptor.wVendorID != 0x0488 || hid_descriptor.wProductID != 0x120A)
++        return;
++
++    OSString* mode = OSDynamicCast(OSString, api->getProperty("Interrupt Mode"));
++    if (!mode || !mode->isEqualTo("APIC")) {
++        IOLog("%s::%s APIC alias: nub is not in APIC mode, alias not used\n", getName(), name);
++        return;
++    }
++
++    OSArray* specs = OSDynamicCast(OSArray, acpi_device->getProperty(gIOInterruptSpecifiersKey));
++    OSData* spec = specs ? OSDynamicCast(OSData, specs->getObject(0)) : NULL;
++    if (!spec || spec->getLength() < 4) {
++        IOLog("%s::%s APIC alias: no interrupt specifier\n", getName(), name);
++        return;
++    }
++    alias_src_gsi = *reinterpret_cast<const UInt32*>(spec->getBytesNoCopy());
++    if (alias_src_gsi != 40) {
++        IOLog("%s::%s APIC alias: unexpected source GSI %u\n", getName(), name, alias_src_gsi);
++        return;
++    }
++
++    IOMemoryDescriptor* md = IOMemoryDescriptor::withPhysicalAddress(ALIAS_PAD_DW0_PHYS, 8, kIODirectionIn);
++    if (md) {
++        pad_map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
++        md->release();
++    }
++    md = IOMemoryDescriptor::withPhysicalAddress(ALIAS_IOAPIC_PHYS, 0x20, kIODirectionInOut);
++    if (md) {
++        ioapic_map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
++        md->release();
++    }
++    if (!pad_map || !ioapic_map) {
++        IOLog("%s::%s APIC alias: MMIO mapping failed\n", getName(), name);
++        teardownApicAlias();
++        return;
++    }
++    pad_dw0 = reinterpret_cast<volatile UInt32*>(pad_map->getVirtualAddress());
++    ioapic_regs = reinterpret_cast<volatile UInt32*>(ioapic_map->getVirtualAddress());
++
++    UInt32 dw0 = pad_dw0[0];
++    UInt32 dw1 = pad_dw0[1];
++    alias_dst_gsi = dw1 & 0x7F;                       // PADCFG DW1 INTSEL
++
++    ioapic_lock = IOSimpleLockAlloc();
++    UInt32 mre = 0;
++    if (ioapic_lock) {
++        IOInterruptState is = IOSimpleLockLockDisableInterrupt(ioapic_lock);
++        mre = (ioapicRead(0x01) >> 16) & 0xFF;        // IOAPIC version: max redirection entry
++        IOSimpleLockUnlockEnableInterrupt(ioapic_lock, is);
++    }
++
++    IOLog("%s::%s APIC alias: pad DW0=0x%08x DW1=0x%08x src GSI %u -> dst GSI %u, IOAPIC MRE %u\n",
++          getName(), name, dw0, dw1, alias_src_gsi, alias_dst_gsi, mre);
++
++    if (!ioapic_lock || (dw0 & 0xFFFFFFFCU) != 0x40100100U || alias_dst_gsi != 110 || alias_dst_gsi > mre || mre > 119) {
++        IOLog("%s::%s APIC alias: sanity check failed (IOxAPIC route %u), alias not used\n",
++              getName(), name, (dw0 >> 20) & 1);
++        teardownApicAlias();
++        return;
++    }
++
++    drain_timer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &VoodooI2CHIDDevice::drainTimerFired));
++    if (!drain_timer || work_loop->addEventSource(drain_timer) != kIOReturnSuccess) {
++        IOLog("%s::%s APIC alias: could not create drain timer\n", getName(), name);
++        OSSafeReleaseNULL(drain_timer);
++        teardownApicAlias();
++        return;
++    }
++
++    apic_alias = true;
++    setProperty("apic-alias", kOSBooleanFalse);
++    setProperty("apic-alias-src-gsi", alias_src_gsi, 32);
++    setProperty("apic-alias-dst-gsi", alias_dst_gsi, 32);
++}
++
++bool VoodooI2CHIDDevice::programApicAlias() {
++    if (!ioapic_regs || !ioapic_lock)
++        return false;
++
++    bool ok = false;
++    UInt32 lo_k = 0, hi_k = 0, lo_new = 0;
++
++    for (int attempt = 0; attempt < 2 && !ok; attempt++) {
++        IOInterruptState is = IOSimpleLockLockDisableInterrupt(ioapic_lock);
++
++        lo_k = ioapicRead(RTE_LO(alias_src_gsi));
++        hi_k = ioapicRead(RTE_HI(alias_src_gsi));
++
++        UInt32 vector = lo_k & 0xFF;
++        UInt32 delivery = (lo_k >> 8) & 0x7;
++        bool remappable = (hi_k >> 16) & 1;            // RTE bit 48: interrupt-remapping format
++
++        if (vector < 0x20 || vector >= 0xFF || delivery != 0 || remappable || (lo_k & (RTE_LEVEL | RTE_ACTIVE_LOW)) || !(ioapicRead(RTE_LO(alias_dst_gsi)) & RTE_MASKED)) {
++            IOSimpleLockUnlockEnableInterrupt(ioapic_lock, is);
++            IOLog("%s::%s APIC alias: RTE %u not usable (lo 0x%08x hi 0x%08x)\n", getName(), name, alias_src_gsi, lo_k, hi_k);
++            return false;
++        }
++
++        // active-low, edge-triggered, same vector/destination as RTE k
++        lo_new = (lo_k & RTE_KEEP_MASK) | RTE_ACTIVE_LOW;
++
++        UInt32 prevLo = ioapicRead(RTE_LO(alias_dst_gsi));
++        UInt32 prevHi = ioapicRead(RTE_HI(alias_dst_gsi));
++        ioapicWrite(RTE_LO(alias_dst_gsi), lo_new | RTE_MASKED);   // mask while updating
++        ioapicWrite(RTE_HI(alias_dst_gsi), hi_k);
++        ioapicWrite(RTE_LO(alias_dst_gsi), lo_new);
++        ioapicWrite(RTE_LO(alias_src_gsi), lo_k | RTE_MASKED);     // silence the spare input
++
++        UInt32 rb_lo = ioapicRead(RTE_LO(alias_dst_gsi));
++        UInt32 rb_hi = ioapicRead(RTE_HI(alias_dst_gsi));
++        UInt32 rb_k = ioapicRead(RTE_LO(alias_src_gsi));
++
++        ok = ((rb_lo & ~0x5000U) == lo_new) && (rb_hi == hi_k) && (rb_k & RTE_MASKED);
++        if (!ok) {
++            ioapicWrite(RTE_LO(alias_dst_gsi), prevLo | RTE_MASKED);
++            ioapicWrite(RTE_HI(alias_dst_gsi), prevHi);
++            ioapicWrite(RTE_LO(alias_src_gsi), lo_k);
++        } else {
++            alias_low = lo_new; alias_high = hi_k; alias_armed = true;
++        }
++        IOSimpleLockUnlockEnableInterrupt(ioapic_lock, is);
++    }
++
++    IOLog("%s::%s APIC alias: RTE %u lo 0x%08x hi 0x%08x -> RTE %u lo 0x%08x (%s)\n",
++          getName(), name, alias_src_gsi, lo_k, hi_k, alias_dst_gsi, lo_new, ok ? "ok" : "verify failed");
++    return ok;
++}
++
++void VoodooI2CHIDDevice::maskApicAlias() {
++    if (!ioapic_regs || !ioapic_lock || !alias_dst_gsi)
++        return;
++    IOInterruptState is = IOSimpleLockLockDisableInterrupt(ioapic_lock);
++    UInt32 lo = ioapicRead(RTE_LO(alias_dst_gsi));
++    if (alias_armed && (lo & ~0x5000U) == alias_low && ioapicRead(RTE_HI(alias_dst_gsi)) == alias_high)
++        ioapicWrite(RTE_LO(alias_dst_gsi), lo | RTE_MASKED);
++    alias_armed = false;
++    IOSimpleLockUnlockEnableInterrupt(ioapic_lock, is);
++}
++
++bool VoodooI2CHIDDevice::aliasLineAsserted() {
++    // GPIORXSTATE (bit 1) is the raw pad level, unaffected by RXINV. The line is active-low.
++    return pad_dw0 && ((pad_dw0[0] & 0x2) == 0);
++}
++
++void VoodooI2CHIDDevice::drainAlias() {
++    if (!apic_alias || !awake)
++        return;
++
++    UInt32 reads = 0;
++    while (reads < ALIAS_MAX_READS && aliasLineAsserted()) {
++        command_gate->attemptAction(OSMemberFunctionCast(IOCommandGate::Action, this, &VoodooI2CHIDDevice::getInputReport));
++        reads++;
++    }
++    alias_drain_reads += reads;
++
++    // Bounded continuation only while a hardware request remains outstanding.
++    if (aliasLineAsserted() && ++alias_retries <= 3)
++        drain_timer->setTimeoutMS(ALIAS_RECHECK_MS);
++    if ((alias_irq_count & 63) == 1) {
++        setProperty("apic-alias-irqs", alias_irq_count, 32);
++        setProperty("apic-alias-drain-reads", alias_drain_reads, 32);
++    }
++}
++
++void VoodooI2CHIDDevice::drainTimerFired(OSObject* owner, IOTimerEventSource* timer) {
++    if (apic_alias && awake && alias_armed) drainAlias();
++}
++
++void VoodooI2CHIDDevice::teardownApicAlias() {
++    if (drain_timer) {
++        drain_timer->cancelTimeout();
++        if (work_loop)
++            work_loop->removeEventSource(drain_timer);
++        OSSafeReleaseNULL(drain_timer);
++    }
++    if (apic_alias)
++        maskApicAlias();
++    apic_alias = false;
++    pad_dw0 = NULL;
++    ioapic_regs = NULL;
++    OSSafeReleaseNULL(pad_map);
++    OSSafeReleaseNULL(ioapic_map);
++    if (ioapic_lock) {
++        IOSimpleLockFree(ioapic_lock);
++        ioapic_lock = NULL;
++    }
++}
+--- a/VoodooI2CHID/VoodooI2CHIDDevice.hpp
++++ b/VoodooI2CHID/VoodooI2CHIDDevice.hpp
+@@ -15,6 +15,8 @@
+ #include <IOKit/acpi/IOACPIPlatformDevice.h>
+ #include <IOKit/IOInterruptEventSource.h>
+ #include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOLocks.h>
+ #include <IOKit/hid/IOHIDDevice.h>
+ #include <IOKit/hid/IOHIDElement.h>
+ #include "../../../Dependencies/helpers.hpp"
+@@ -317,6 +319,44 @@
+     void startInterrupt();
+ 
+     void stopInterrupt();
++
++    /* ---- APIC alias mode (Dell Latitude 5310 ALPS touchpad, TPD1) ----
++     *
++     * The touchpad's GPIO pad (GPP_B3) is PADCFGLOCK'd by the BIOS as level-triggered
++     * with RXINV=0, so the active-low line looks permanently asserted to the GPIO
++     * controller (interrupt storm). The pad is also routed to IOAPIC input 51, which
++     * Windows uses, but macOS' AppleAPIC only manages inputs 0..47.
++     *
++     * Alias mode: ACPI (SSDT) hands this device a spare IOAPIC input k (< 48, edge).
++     * After AppleAPIC programs RTE k, we copy its vector/destination into RTE 51
++     * (active-low, edge), and mask RTE k. Input 51 then raises AppleAPIC's vector for k.
++     * After each read we check the pad's raw RX state and keep draining while the
++     * line is still low (HID-over-I2C keeps INT low while reports are queued).
++     */
++    bool apic_alias = false;
++    bool alias_armed = false;
++    UInt32 alias_retries = 0;
++    UInt32 alias_low = 0, alias_high = 0;
++    UInt32 alias_src_gsi = 0;              // k, from our IOInterruptSpecifiers
++    UInt32 alias_dst_gsi = 0;              // 51, read from pad DW1 INTSEL
++    IOMemoryMap* ioapic_map = NULL;
++    volatile UInt32* ioapic_regs = NULL;
++    IOMemoryMap* pad_map = NULL;
++    volatile UInt32* pad_dw0 = NULL;       // read-only use
++    IOSimpleLock* ioapic_lock = NULL;
++    IOTimerEventSource* drain_timer = NULL;
++    UInt32 alias_irq_count = 0;
++    UInt32 alias_drain_reads = 0;
++
++    void setupApicAlias();
++    void teardownApicAlias();
++    bool programApicAlias();
++    void maskApicAlias();
++    bool aliasLineAsserted();
++    void drainAlias();
++    void drainTimerFired(OSObject* owner, IOTimerEventSource* timer);
++    UInt32 ioapicRead(UInt32 reg);
++    void ioapicWrite(UInt32 reg, UInt32 value);
+ };
+ 
+ 
+--- a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
++++ b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
+@@ -97,13 +97,35 @@
+     if (report_type == kIOHIDReportTypeInput && readyForReports())
+         clock_get_uptime(&last_multi_touch_event);
+     
+-    // Ignore touchpad interaction(s) shortly after typing
+-    if (now_ns - key_time < max_after_typing)
+-        return;
++    // Ignore touchpad interaction(s) shortly after typing, but never physical buttons:
++    // the device sends a single release report, and dropping it leaves the button stuck down.
++    if (now_ns - key_time < max_after_typing) {
++        bool button_activity = digitiser.external_buttons.value() ||
++            (digitiser.primaryButton && digitiser.primaryButton->getValue()) ||
++            (digitiser.secondaryButton && digitiser.secondaryButton->getValue()) ||
++            (digitiser.tertiaryButton && digitiser.tertiaryButton->getValue());
++        if (!button_activity)
++            return;
++    }
+     
+     if (!readyForReports() || report_type != kIOHIDReportTypeInput)
+         return;
+ 
++    if (digitiser.contact_count && report_id == digitiser.contact_count->getReportID() &&
++        digitiser.contact_count->getValue() == 0 && digitiser.current_report == 1) {
++        // A touchpad report with ContactCount 0 that is not a hybrid-mode continuation (we're not in the
++        // middle of a frame): a frame with no fingers at all, e.g. a separate physical button report.
++        // Don't carry over the finger count of the previous touch, or the MT2 simulator keeps getting a
++        // stale "finger up" contact while the button is held, which macOS turns into repeated clicks.
++        digitiser.current_contact_count = 0;
++        digitiser.report_count = 1;
++        for (int i = 0; i < (int)digitiser.transducers->getCount(); i++) {
++            VoodooI2CDigitiserTransducer* t = OSDynamicCast(VoodooI2CDigitiserTransducer, digitiser.transducers->getObject(i));
++            if (t)
++                t->is_valid = false;
++        }
++    }
++
+     if (digitiser.contact_count && digitiser.contact_count->getValue()) {
+         digitiser.current_contact_count = digitiser.contact_count->getValue();
+         
+@@ -123,7 +145,17 @@
+         event.external_buttons = digitiser.external_buttons.value();
+         event.transducers = digitiser.transducers;
+ 
+-        forwardReport(event, timestamp);
++        VoodooI2CDigitiserTransducer* t0 = OSDynamicCast(VoodooI2CDigitiserTransducer, digitiser.transducers->getObject(0));
++        UInt32 buttons = (event.external_buttons << 1) | (t0 ? (t0->physical_button.value() & 1) : 0);
++        bool empty = (event.contact_count == 0);
++
++        // While a separate button is held with no finger on the pad, the device streams identical
++        // reports every ~6 ms. Forward only the first one and any button change.
++        if (!(empty && last_forward_empty && buttons == last_forward_buttons)) {
++            forwardReport(event, timestamp);
++            last_forward_empty = empty;
++            last_forward_buttons = buttons;
++        }
+         
+         digitiser.report_count = 1;
+         digitiser.current_report = 1;
+@@ -771,12 +803,29 @@
+     if (usage == kHIDUsage_Button_1) {
+         // Button 1 is the button integrated with the digitizer (the clickpad itself)
+         setButtonState(&transducer->physical_button, 0, value, timestamp);
+-    } else if (usage <= kHIDUsage_Button_3) {
++    } else if (usage >= kHIDUsage_Button_2 && usage <= kHIDUsage_Button_3) {
+         // Button 2/3 are external buttons, shifted down by one so the value can be sent
+         // through the trackpoint device as plain mouse buttons
+         transducer->has_secondary_button = true;
+-        setButtonState(&digitiser.external_buttons, usage - kHIDUsage_Button_2, value, timestamp);
++        uint64_t t, ns;
++        clock_get_uptime(&t);
++        absolutetime_to_nanoseconds(t, &ns);
++        UInt32 bit = usage - kHIDUsage_Button_2;
++        setButtonState(&digitiser.external_buttons, bit, debounceButton(bit, digitiser.external_buttons.value(), value, ns), timestamp);
+     }
++}
++
++UInt32 VoodooI2CMultitouchHIDEventDriver::debounceButton(UInt32 bit, UInt32 current, UInt32 raw, uint64_t now_ns) {
++    // Mechanical bounce: a press arriving within 30 ms of this button's (debounced) release is ignored.
++    // Seen on the Dell ALPS pad: release, re-press after 10 ms, release after 15 ms -> a double click.
++    // While a button is held the pad repeats its report every ~6 ms, so a press swallowed here is
++    // picked up again after the window instead of getting stuck released.
++    bool was_down = (current >> bit) & 1;
++    if (was_down && !raw)
++        btn_release_ns[bit & 1] = now_ns;
++    if (!was_down && raw && btn_release_ns[bit & 1] && now_ns - btn_release_ns[bit & 1] < 30000000ULL)
++        return 0;
++    return raw;
+ }
+ 
+ inline void VoodooI2CMultitouchHIDEventDriver::setButtonState(DigitiserTransducerButtonState* state, UInt32 bit, UInt32 value, AbsoluteTime timestamp) {
+--- a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
++++ b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
+@@ -291,6 +291,11 @@
+     virtual IOReturn parseElements(UInt32 usage);
+ 
+  private:
++    // ---- Separate physical buttons (e.g. Dell ALPS DELL099F: Button 2/3 in the PTP report) ----
++    uint64_t btn_release_ns[2] = {0, 0};   // time of the last debounced 1->0 per button, for debounce
++    bool last_forward_empty = false;       // last forwarded frame had no contacts
++    UInt32 last_forward_buttons = 0;       // button state of the last forwarded frame
++    UInt32 debounceButton(UInt32 bit, UInt32 current, UInt32 raw, uint64_t now_ns);
+     SInt32 absolute_axis_removal_percentage = 15;
+     
+     bool ignore_all;
